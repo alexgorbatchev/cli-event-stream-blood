@@ -1,4 +1,4 @@
-blood := env_var_or_default("BLOOD", home_directory() / ".blood/bin/blood")
+blood := env_var_or_default("BLOOD", "blood")
 
 default:
     @just --list

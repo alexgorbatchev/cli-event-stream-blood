@@ -22,7 +22,7 @@
 
 # Prerequisites
 
-- Blood 0.0.25 and Clang 16 or newer on macOS or Linux.
+- Blood 0.0.26 and Clang 16 or newer on macOS or Linux.
 
 # Installation
 
