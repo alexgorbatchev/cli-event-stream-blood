@@ -1,0 +1,299 @@
+namespace cli_event_stream
+
+@derive(std.Json)
+priv struct Event {
+    kind: str
+    message: str
+    percent: Option<u64>
+}
+
+priv fn sample() -> Event {
+    Event { kind: "progress", message: "first\nsecond\r", percent: .None }
+}
+
+priv fn make_pipe() -> (std.os.Fd, std.os.Fd) needs { std.sys.ProcSys } fails { std.os.Errno } {
+    let fds = std.sys.PipePair { read: -1, write: -1 }
+    std.sys.ProcSys.pipe(mut fds)?
+    (std.os.from_raw(fds.read), std.os.from_raw(fds.write))
+}
+
+test "inactive reporter ignores cancellation" {
+    provide { std.os.Libc, DescriptorSys, std.tasks.PoolTasks } {
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        cancel.cancel()
+        let reporter = Reporter.inactive()
+        defer Reporter.close(move reporter)?
+        reporter.emit(sample(), cancel)?
+    }
+}
+
+test "duplicates a regular file and writes a complete escaped frame" {
+    provide { std.os.Libc, DescriptorSys, std.tasks.PoolTasks, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("ces-file")?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("progress")?
+        let file = std.sys.Fs.open(path, .CreateNew)?
+        defer std.sys.Fs.close_quiet(move file)
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        {
+            let reporter = Reporter.connect(.Fd { number: file.borrow().raw_fd() }, cancel)?
+            defer Reporter.close(move reporter)?
+            reporter.emit(sample(), cancel)?
+        }
+        std.sys.Fs.write_all(file, "caller-owned\n")?
+        assert std.sys.Fs.read_text(path)? == "{\"kind\":\"progress\",\"message\":\"first\\nsecond\\r\",\"percent\":null}\ncaller-owned\n"
+    }
+}
+
+test "closed pipe reports broken pipe and leaves caller descriptor open" {
+    provide { std.os.Libc, std.sys.ProcSys, DescriptorSys, std.tasks.PoolTasks, std.sys.Host } {
+        let (reader, writer) = make_pipe()?
+        std.os.close_quiet(move reader)
+        defer std.os.close_quiet(move writer)
+        let raw = writer.borrow().raw_fd()
+        let original = std.os.Libc.fcntl(raw, std.os.F_GETFL, 0)?
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        {
+            let reporter = Reporter.connect(.Fd { number: raw }, cancel)?
+            defer Reporter.close(move reporter)?
+            let broken = try {
+                reporter.emit(sample(), cancel)?
+                false
+            } catch {
+                std.sys.IoError { kind, .. } => kind is .BrokenPipe,
+                _ => ?,
+            }
+            assert broken
+        }
+        assert std.os.Libc.fcntl(raw, std.os.F_GETFL, 0)? == original
+    }
+}
+
+test "cancellation cuts off pipe backpressure and prevents a second partial frame" {
+    provide { std.os.Libc, std.sys.ProcSys, DescriptorSys, std.tasks.PoolTasks, std.sys.Host } {
+        let (reader, writer) = make_pipe()?
+        defer std.os.close_quiet(move reader)
+        defer std.os.close_quiet(move writer)
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let reporter = Reporter.connect(.Fd { number: writer.borrow().raw_fd() }, cancel)?
+        defer Reporter.close(move reporter)?
+        let message = std.text.repeat("x", 1024 * 1024)
+        let result = scope {
+            let stop = fork {
+                // A positive read proves the first frame reached the pipe.
+                defer cancel.cancel()
+                let poll = std.os.poll_batch(reader.borrow().raw_fd(), std.os.POLLIN)
+                let ready = std.os.Libc.poll(mut poll, std.ffi.CNfds.from_u64(1), 1000)? == 1
+                // Leave the reader untouched until the producer is waiting for space.
+                std.os.Libc.poll(mut poll, std.ffi.CNfds.from_u64(0), 40)?
+                ready
+            }
+            let cancelled = try {
+                reporter.emit(Event { kind: "oversized", message, percent: .None }, cancel)?
+                false
+            } catch {
+                std.tasks.Cancelled { .. } => true,
+                std.sys.IoError { .. } | InvalidRecord {} | InterruptedStream {} => false,
+            }
+            assert std.tasks.Task.join(move stop)?
+            cancelled
+        }
+        assert result
+        let another = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move another)
+        let interrupted = try {
+            reporter.emit(sample(), another)?
+            false
+        } catch {
+            InterruptedStream {} => true,
+            _ => ?,
+        }
+        assert interrupted
+    }
+}
+
+test "connects to Unix sockets and loopback TCP by hostname or literal" {
+    provide { std.os.Libc, DescriptorSys, std.tasks.PoolTasks, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "ces-socket")?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("progress.sock")?
+        let unix_listener = std.sys.Unix.listen(path, 1)?
+        defer std.sys.Net.close_quiet(move unix_listener)
+        let address = std.sys.SocketAddr.parse("127.0.0.1:0")?
+        let tcp_listener = std.sys.Net.listen(address, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move tcp_listener)
+        let port = std.sys.Net.local_port(tcp_listener)?
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        {
+            let reporter = Reporter.connect(.Unix { path }, cancel)?
+            defer Reporter.close(move reporter)?
+            reporter.emit(sample(), cancel)?
+        }
+        let unix_peer = std.sys.Unix.accept(unix_listener)?
+        defer std.sys.Net.close_quiet(move unix_peer)
+        assert read_event(unix_peer)?.message == sample().message
+
+        for address in ["localhost:$port", "127.0.0.1:$port"] {
+            {
+                let reporter = Reporter.connect(.Tcp { address: address.clone() }, cancel)?
+                defer Reporter.close(move reporter)?
+                reporter.emit(sample(), cancel)?
+            }
+            let tcp_peer = std.sys.Net.accept(tcp_listener)?
+            defer std.sys.Net.close_quiet(move tcp_peer)
+            assert read_event(tcp_peer)?.kind == "progress"
+        }
+    }
+}
+
+priv fn read_event(fd: std.os.Fd) -> Event needs { std.sys.Net }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    let bytes = std.bytes.Bytes.new()
+    while std.sys.Net.recv(fd, mut bytes)? != 0 {}
+    let line = bytes.to_str()?
+    std.json.decode<Event>(line)?
+}
+
+test "connect classifies bad descriptors, missing endpoints, malformed ports and cancellation" {
+    provide { std.os.Libc, DescriptorSys, std.tasks.PoolTasks, std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "ces-errors")?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("missing.sock")?
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let fd_failed = try {
+            Reporter.close(Reporter.connect(.Fd { number: 2147483647 }, cancel)?)?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+            _ => ?,
+        }
+        assert fd_failed
+        let missing = try {
+            Reporter.close(Reporter.connect(.Unix { path }, cancel)?)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is .NotFound,
+            _ => ?,
+        }
+        assert missing
+        for invalid in ["missing-port", ":42", "localhost:abc", "localhost:65536"] {
+            let bad_address = try {
+                Reporter.close(Reporter.connect(.Tcp { address: invalid.clone() }, cancel)?)?
+                false
+            } catch {
+                InvalidTarget { value } => value == invalid,
+                _ => ?,
+            }
+            assert bad_address
+        }
+        cancel.cancel()
+        let cancelled = try {
+            Reporter.close(Reporter.connect(.Fd { number: 2147483647 }, cancel)?)?
+            false
+        } catch {
+            std.tasks.Cancelled { .. } => true,
+            _ => ?,
+        }
+        assert cancelled
+    }
+}
+
+priv fn emit_batch(reporter: view Reporter, start: u64, cancel: std.tasks.CancelSource) -> bool
+    needs { std.os.Libc, DescriptorSys, std.tasks.Tasks }
+{
+    let message = std.text.repeat("x", 16384)
+    try {
+        for number in start..(start + 8) {
+            reporter.emit(Event { kind: "concurrent", message: message.clone(), percent: .Some(number) }, cancel)?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } | InvalidRecord {} | InterruptedStream {} | std.tasks.Cancelled { .. } => false,
+    }
+}
+
+test "concurrent writers deliver complete distinct records larger than a pipe buffer write" {
+    provide { std.os.Libc, std.sys.ProcSys, DescriptorSys, std.tasks.PoolTasks, std.sys.Host } {
+        let (reader, writer) = make_pipe()?
+        defer std.os.close_quiet(move reader)
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        defer std.os.close_quiet(move writer)
+        let reporter = Reporter.connect(.Fd { number: writer.borrow().raw_fd() }, cancel)?
+        defer Reporter.close(move reporter)?
+
+        let output = std.bytes.Bytes.new()
+        scope {
+            let first = fork { emit_batch(reporter, 0, cancel) }
+            let second = fork { emit_batch(reporter, 8, cancel) }
+            // Drain until the exact total bytes or until an idle read times out.
+            // Each record has 16 KiB of payload, so draining overlaps writes.
+            let newlines: u64 = 0
+            let read_ok = try {
+                let data: [u8; 4096] = [0; 4096]
+                let raw = reader.borrow().raw_fd()
+                while newlines < 16 {
+                    let poll = std.os.poll_batch(raw, std.os.POLLIN)
+                    if std.os.Libc.poll(mut poll, std.ffi.CNfds.from_u64(1), 1000)? == 0 {
+                        break
+                    }
+                    let n = std.os.Libc.read(raw, mut data)?
+                    if n == 0 { break }
+                    let chunk = data[..n.to_u64()]
+                    for byte: u8 in chunk {
+                        if byte == '\n' { newlines += 1 }
+                    }
+                    output.push_bytes(chunk)
+                }
+                newlines == 16
+            } catch {
+                std.os.Errno { .. } => false,
+            }
+            if !read_ok { cancel.cancel() }
+            let first_result = std.tasks.Task.join_ok(move first)
+            let second_result = std.tasks.Task.join_ok(move second)
+            assert read_ok && first_result && second_result
+        }
+
+        let seen = Set.new<u64>()
+        for line in output.to_str()?.lines() {
+            let event = std.json.decode<Event>(line)?
+            assert event.kind == "concurrent"
+            assert event.message == std.text.repeat("x", 16384)
+            let .Some(number) = event.percent else { fail std.NotFound {} }
+            assert number < 16 && seen.insert(number)
+        }
+        assert seen.len() == 16
+    }
+}
+
+test "an expired connect deadline fails before dialing" {
+    provide { std.os.Libc, std.tasks.PoolTasks, std.sys.Host } {
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let expired = try {
+            std.os.close_quiet(connect_unix("/tmp/unused-progress.sock", 0, cancel)?)
+            false
+        } catch {
+            ConnectTimeout {} => true,
+            _ => ?,
+        }
+        assert expired
+        let addr = std.sys.SocketAddr.parse("127.0.0.1:1")?
+        let tcp_expired = try {
+            std.os.close_quiet(dial_tcp(addr, 0, cancel)?)
+            false
+        } catch {
+            ConnectTimeout {} => true,
+            _ => ?,
+        }
+        assert tcp_expired
+    }
+}

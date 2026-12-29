@@ -1,0 +1,29 @@
+namespace cli_event_stream
+
+test "classifies target spellings in source order" {
+    assert Target.parse("　stdout ")? == Target.Stdout
+    assert Target.parse("stdout://")? == Target.Stdout
+    assert Target.parse("stderr")? == Target.Stderr
+    assert Target.parse("stderr://")? == Target.Stderr
+    assert Target.parse("fd://+3")? == Target.Fd { number: 3 }
+    assert Target.parse("fd://2147483647")? == Target.Fd { number: 2147483647 }
+    assert Target.parse("unix://relative.sock")? == Target.Unix { path: "relative.sock" }
+    assert Target.parse("/tmp/reporter")? == Target.Unix { path: "/tmp/reporter" }
+    assert Target.parse("./foo")? == Target.Unix { path: "./foo" }
+    assert Target.parse("../foo")? == Target.Unix { path: "../foo" }
+    assert Target.parse("local:name.sock")? == Target.Unix { path: "local:name.sock" }
+    assert Target.parse("tcp://localhost:80")? == Target.Tcp { address: "localhost:80" }
+    assert Target.parse("[::1]:80")? == Target.Tcp { address: "[::1]:80" }
+}
+
+test "rejects malformed targets without networking" {
+    for raw in ["", "garbage", "fd://", "fd:// 3", "fd://-1", "fd://2147483648", "fd://9223372036854775808", "https://example.org", "unix://", "tcp://"] {
+        let invalid = try {
+            Target.parse(raw)?
+            false
+        } catch {
+            InvalidTarget { value } => value == raw,
+        }
+        assert invalid
+    }
+}

@@ -1,0 +1,149 @@
+namespace cli_event_stream
+
+pub shareable extern service DescriptorSys {
+    fn duplicate(fd: i32) -> i32 fails { std.os.Errno } = "cli_event_stream_dup"
+    fn write(fd: i32, bytes: [u8]) -> i64 fails { std.os.Errno } = "cli_event_stream_write"
+}
+
+priv linear struct Writer {
+    raw: i32
+    restore_flags: Option<i32>
+    interrupted: bool = false
+}
+
+pub struct Reporter {
+    priv writer: std.sync.Mutex<Writer>
+    priv active: bool
+}
+
+@derive(Copy)
+pub struct InvalidRecord {}
+@derive(Copy)
+pub struct InterruptedStream {}
+@derive(Copy)
+pub struct ConnectTimeout {}
+
+pub fn Reporter.inactive() -> Reporter {
+    Reporter { writer: std.sync.Mutex.new(Writer { raw: -1, restore_flags: .None }), active: false }
+}
+
+pub fn Reporter.connect(target: Target, cancel: std.tasks.CancelSource) -> Reporter
+    needs { std.os.Libc, DescriptorSys, std.sys.Net, std.sys.Dns, std.tasks.Tasks }
+    fails { std.sys.IoError, std.sys.DnsError, InvalidTarget, std.tasks.Cancelled, ConnectTimeout }
+{
+    check_cancel(cancel)?
+    let deadline = std.perf.now_ns() + 10_000_000_000
+    let writer = match target {
+        .Stdout => borrow_descriptor(1)?,
+        .Stderr => borrow_descriptor(2)?,
+        .Fd { number } => borrow_descriptor(number)?,
+        .Unix { path } => Writer { raw: std.os.into_raw(connect_unix(path, deadline, cancel)?), restore_flags: .None },
+        .Tcp { address } => Writer { raw: std.os.into_raw(connect_tcp(address, deadline, cancel)?), restore_flags: .None },
+    }
+    Reporter { writer: std.sync.Mutex.new(move writer), active: true }
+}
+
+pub fn Reporter.emit<T: std.Json>(reporter: view Reporter, record: T, cancel: std.tasks.CancelSource)
+    needs { std.os.Libc, DescriptorSys, std.tasks.Tasks }
+    fails { std.sys.IoError, InvalidRecord, InterruptedStream, std.tasks.Cancelled }
+{
+    if !reporter.active { return }
+    check_cancel(cancel)?
+    let line = std.json.encode(record)
+    if line.is_empty() || line.contains("\n") || line.contains("\r") { fail InvalidRecord {} }
+    line.push("\n")
+
+    // Try the lock so a cancelled emitter can leave the queue while another
+    // task holds the writer under backpressure.
+    while true {
+        check_cancel(cancel)?
+        let flushed = reporter.writer.try_with { mut state =>
+            write_record(mut state, line, cancel)?
+        }
+        if flushed.is_some() { return }
+        std.tasks.sleep(std.time.millis(5))?
+    }
+}
+
+pub fn Reporter.close(move reporter: Reporter) needs { std.os.Libc } fails { std.sys.IoError } {
+    let Reporter { writer, active } = move reporter
+    let state = std.sync.Mutex.into_inner(move writer)
+    let Writer { raw, restore_flags, interrupted: _ } = move state
+    if !active { return }
+    let flags_error: Option<std.sys.IoError> = if restore_flags is .Some(flags) {
+        try {
+            std.os.Libc.fcntl(raw, std.os.F_SETFL, flags)?
+            .None
+        } catch {
+            std.os.Errno { code } => .Some(std.sys.io_of(code, "restore progress descriptor")),
+        }
+    } else {
+        .None
+    }
+    try {
+        std.os.close(std.os.from_raw(raw))?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "close progress descriptor"),
+    }
+    if flags_error is .Some(error) { fail error }
+}
+
+priv fn check_cancel(cancel: std.tasks.CancelSource) fails { std.tasks.Cancelled } {
+    if cancel.is_cancelled() || std.tasks.scope_cancelled() { fail std.tasks.Cancelled {} }
+}
+
+priv fn borrow_descriptor(raw: i32) -> Writer needs { std.os.Libc, DescriptorSys } fails { std.sys.IoError } {
+    try {
+        let duplicate = DescriptorSys.duplicate(raw)?
+        errdefer std.os.close_quiet(std.os.from_raw(duplicate))
+        let metadata = std.sys.zero_stat()
+        std.os.Libc.fstat(duplicate, mut metadata)?
+        if std.sys.stat_meta(metadata).kind is .File {
+            return Writer { raw: duplicate, restore_flags: .None }
+        }
+        let flags = std.os.Libc.fcntl(duplicate, std.os.F_GETFL, 0)?
+        std.os.Libc.fcntl(duplicate, std.os.F_SETFL, flags | std.os.O_NONBLOCK)?
+        Writer { raw: duplicate, restore_flags: .Some(flags) }
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "fd://$raw"),
+    }
+}
+
+priv fn write_record(mut state: Writer, line: [u8], cancel: std.tasks.CancelSource)
+    needs { std.os.Libc, DescriptorSys }
+    fails { std.sys.IoError, InterruptedStream, std.tasks.Cancelled }
+{
+    if state.interrupted { fail InterruptedStream {} }
+    let raw = state.raw
+    let offset: u64 = 0
+    while offset < line.len() {
+        check_cancel(cancel)?
+        let wrote = try {
+            DescriptorSys.write(raw, line[offset..])?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                if code == std.os.EAGAIN {
+                    wait_writable(raw)?
+                    continue
+                }
+                fail std.sys.io_of(code, "write progress record")
+            },
+        }
+        if wrote == 0 { fail std.sys.io(.BrokenPipe, "write progress record") }
+        offset += wrote.to_u64()
+        state.interrupted = offset < line.len()
+    }
+}
+
+priv fn wait_writable(raw: i32) -> bool needs { std.os.Libc } fails { std.sys.IoError } {
+    let poll = std.os.poll_batch(raw, std.os.POLLOUT)
+    try {
+        std.os.Libc.poll(mut poll, std.ffi.CNfds.from_u64(1), 20)? > 0
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.EINTR { return false }
+            fail std.sys.io_of(code, "wait for progress descriptor")
+        },
+    }
+}

@@ -1,0 +1,54 @@
+namespace cli_event_stream
+
+@derive(Eq)
+pub enum Target {
+    Stdout
+    Stderr
+    Unix { path: str }
+    Tcp { address: str }
+    Fd { number: i32 }
+}
+
+pub struct InvalidTarget { value: str }
+
+pub fn Target.parse(value: str) -> Target fails { InvalidTarget } {
+    let raw = trim_target(value)
+    if raw == "stdout" || raw == "stdout://" { return .Stdout }
+    if raw == "stderr" || raw == "stderr://" { return .Stderr }
+    if raw.starts_with("fd://") {
+        let number = try {
+            std.num.parse_i64(raw[5..])?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => fail InvalidTarget { value: raw.clone() }
+        }
+        if number >= 0 && number <= 2147483647 { return .Fd { number: number.to_i32() } }
+        fail InvalidTarget { value: raw.clone() }
+    }
+    if raw.starts_with("unix://") && raw.len() > 7 {
+        return .Unix { path: raw[7..].clone() }
+    }
+    if raw.starts_with("tcp://") && raw.len() > 6 {
+        return .Tcp { address: raw[6..].clone() }
+    }
+    if raw.contains("://") { fail InvalidTarget { value: raw.clone() } }
+    if raw.starts_with("/") || raw.starts_with("./") || raw.starts_with("../") || raw.ends_with(".sock") {
+        return .Unix { path: raw.clone() }
+    }
+    if raw.contains(":") { return .Tcp { address: raw.clone() } }
+    fail InvalidTarget { value: raw.clone() }
+}
+
+priv fn trim_target(value: str) -> str {
+    let offset: u64 = 0
+    let first = value.len()
+    let last = value.len()
+    while offset < value.len() {
+        let char = std.text.decode_char(value, offset)
+        if !std.text.is_whitespace(char.c) {
+            if first == value.len() { first = offset }
+            last = offset + char.len
+        }
+        offset += char.len
+    }
+    value[first..last].clone()
+}

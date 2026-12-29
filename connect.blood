@@ -1,0 +1,89 @@
+namespace cli_event_stream
+
+priv fn connect_unix(path: str, deadline: u64, cancel: std.tasks.CancelSource) -> std.os.Fd
+    needs { std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, std.tasks.Cancelled, ConnectTimeout }
+{
+    while std.perf.now_ns() < deadline {
+        check_cancel(cancel)?
+        try {
+            return std.os.unix_connect_nonblocking(path)?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                if code != std.os.EAGAIN && code != std.os.EINPROGRESS {
+                    fail std.sys.io_of(code, path)
+                }
+                std.tasks.sleep(std.time.millis(20))?
+            },
+        }
+    }
+    check_cancel(cancel)?
+    fail ConnectTimeout {}
+}
+
+priv fn connect_tcp(address: str, deadline: u64, cancel: std.tasks.CancelSource) -> std.os.Fd
+    needs { std.os.Libc, std.sys.Net, std.sys.Dns }
+    fails { std.sys.IoError, std.sys.DnsError, InvalidTarget, std.tasks.Cancelled, ConnectTimeout }
+{
+    let literal: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse(address)?) } catch {
+        std.Malformed { .. } => .None,
+    }
+    if literal is .Some(addr) { return dial_tcp(addr, deadline, cancel)? }
+
+    let separator = try { std.text.rfind(address, ":")? } catch {
+        NotFound { .. } => fail InvalidTarget { value: address.clone() },
+    }
+    let host = address[..separator].clone()
+    let port = try { std.num.parse_u64(address[separator + 1..])? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail InvalidTarget { value: address.clone() },
+    }
+    if host.is_empty() || host.contains(":") || port > 65535 {
+        fail InvalidTarget { value: address.clone() }
+    }
+    let resolved = std.sys.Dns.resolve(host)?
+    check_connect(deadline, cancel)?
+    let last_error = std.sys.io(.NotFound, host)
+    for ip in resolved {
+        let endpoint = if ip.contains(":") { "[$ip]:$port" } else { "$ip:$port" }
+        let addr = try { std.sys.SocketAddr.parse(endpoint)? } catch {
+            std.Malformed { .. } => continue,
+        }
+        try {
+            return dial_tcp(addr, deadline, cancel)?
+        } catch {
+            std.sys.IoError { kind, path } => last_error = std.sys.IoError { kind, path },
+            _ => ?,
+        }
+    }
+    fail last_error
+}
+
+priv fn dial_tcp(addr: std.sys.SocketAddr, deadline: u64, cancel: std.tasks.CancelSource) -> std.os.Fd
+    needs { std.os.Libc, std.sys.Net }
+    fails { std.sys.IoError, std.tasks.Cancelled, ConnectTimeout }
+{
+    check_connect(deadline, cancel)?
+    let connection = std.sys.Net.connect_start(addr)?
+    match move connection {
+        .Connected { fd } => move fd,
+        .InProgress { fd } => {
+            errdefer std.os.close_quiet(move fd)
+            let raw = fd.borrow().raw_fd()
+            while true {
+                check_connect(deadline, cancel)?
+                if wait_writable(raw)? { break }
+            }
+            check_connect(deadline, cancel)?
+            std.sys.Net.connect_finish(fd)?
+            move fd
+        },
+    }
+}
+
+priv fn check_connect(deadline: u64, cancel: std.tasks.CancelSource)
+    fails { std.tasks.Cancelled, ConnectTimeout }
+{
+    check_cancel(cancel)?
+    if std.perf.now_ns() >= deadline { fail ConnectTimeout {} }
+}

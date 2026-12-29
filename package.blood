@@ -1,0 +1,10 @@
+Package {
+    name: "cli_event_stream"
+    version: "0.1.0"
+    caps: [.Net, .Scheduler]
+    test_caps: [.Env, .Fs]
+    ffi: Ffi {
+        symbols: ["cli_event_stream_dup", "cli_event_stream_write"]
+        common: Link { c_sources: ["descriptor.c"] }
+    }
+}
