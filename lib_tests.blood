@@ -11,7 +11,7 @@ priv fn sample() -> Event {
     Event { kind: "progress", message: "first\nsecond\r", percent: .None }
 }
 
-priv fn make_pipe() -> (std.os.Fd, std.os.Fd) needs { std.sys.ProcSys } fails { std.os.Errno } {
+priv fn make_pipe() -> (std.os.Fd, std.os.Fd) needs { std.sys.ProcSys, std.os.Libc } fails { std.os.Errno } {
     let fds = std.sys.PipePair { read: -1, write: -1 }
     std.sys.ProcSys.pipe(mut fds)?
     (std.os.from_raw(fds.read), std.os.from_raw(fds.write))

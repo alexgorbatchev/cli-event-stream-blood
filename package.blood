@@ -7,5 +7,5 @@ Package {
         symbols: ["cli_event_stream_dup", "cli_event_stream_write"]
         common: Link { c_sources: ["descriptor.c"] }
     }
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
 }
